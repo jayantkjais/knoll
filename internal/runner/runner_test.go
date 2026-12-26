@@ -45,6 +45,18 @@ func newEngineTestRunner(t *testing.T, home string, d deps, cfg Config) *Runner 
 	return r
 }
 
+// within returns the next value of c. It fails the test after 10 s, so that a fault does not stop the tests until the
+// limit of the package.
+func within[T any](t *testing.T, what string, c <-chan T) (v T) {
+	t.Helper()
+	select {
+	case v = <-c:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s does not come", what)
+	}
+	return v
+}
+
 // seedImages marks the knoll images of every kind as ready on f.
 func seedImages(f *fakeBackend) *fakeBackend {
 	for _, k := range images.Kinds() {
@@ -611,7 +623,7 @@ func TestInfoReportsTheHostPlatform(t *testing.T) {
 
 func TestEngineDown(t *testing.T) {
 	f := newFake()
-	f.infoErr = fmt.Errorf("%w: dial unix /var/run/docker.sock: connect: no such file", backend.ErrUnavailable)
+	f.infoErr = awayErr("dial unix /var/run/docker.sock: connect: no such file")
 	r := newTestRunner(t, tempHome(t), f, Config{})
 	ctx := context.Background()
 	info, err := r.Info(ctx)

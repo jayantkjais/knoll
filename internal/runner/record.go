@@ -86,10 +86,7 @@ func newRecordingID() string {
 
 // shuttingDown reports whether jobs end because the process or the runner stops.
 func (r *Runner) shuttingDown() bool {
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	return closed || r.jobs.Closed()
+	return r.Closed() || r.jobs.Closed()
 }
 
 // recordRoot is the default folder of recordings: $KNOLL_HOME/recordings.
@@ -282,6 +279,8 @@ func (s *encoderSession) close() {
 	s.grab.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	ctx, end := s.r.whileAnswers(ctx, s.be)
+	defer end()
 	if err := s.be.Remove(ctx, s.cid); err != nil && !errors.Is(err, backend.ErrNotFound) {
 		s.r.log.Warn("remove encoder container", "container", s.cid, "err", err)
 	}
@@ -416,7 +415,8 @@ func (r *Runner) StartRecording(ctx context.Context, id string, req model.Record
 	return r.launchRecording(rc, rec, sess, f)
 }
 
-// launchRecording queues the job that records into f.
+// launchRecording queues the job that records into f, the last part of rc. When the queue refuses the job, nothing of
+// this part stays, and the store does not change.
 func (r *Runner) launchRecording(rc model.Recording, rec store.Record, sess *encoderSession, f *os.File) (model.Recording, error) {
 	l := &liveRec{rec: rc, writer: recording.NewWriter(f, rc.Format == model.RecordFormatMP4), partStart: r.now(),
 		stop: make(chan struct{}), done: make(chan struct{})}
@@ -445,7 +445,13 @@ func (r *Runner) launchRecording(rc model.Recording, rec store.Record, sess *enc
 		},
 	})
 	if err != nil {
-		cleanup()
+		sess.close()
+		l.writer.Close()
+		_ = os.Remove(rc.Parts[len(rc.Parts)-1].Path)
+		r.recMu.Lock()
+		delete(r.recs, rc.ID)
+		r.recMu.Unlock()
+		close(l.done)
 		return model.Recording{}, err
 	}
 	l.mu.Lock()
@@ -789,6 +795,7 @@ func (r *Runner) resumeRecordings() {
 	}
 	go func() {
 		defer done()
+		defer close(r.resumed)
 		recs, err := r.store.Recordings(r.ctx, "")
 		if err != nil {
 			r.log.Warn("list recordings", "err", err)
@@ -799,7 +806,6 @@ func (r *Runner) resumeRecordings() {
 				r.resumeRecording(rc)
 			}
 		}
-		r.removeEncoders()
 	}()
 }
 
@@ -831,21 +837,23 @@ func (r *Runner) CheckJob(ctx context.Context, id string) error {
 	return nil
 }
 
-// removeEncoders removes encoder containers of this node that no recording uses.
-func (r *Runner) removeEncoders() {
-	for id := range r.readyEngines(r.ctx) {
-		_, be, _, err := r.engineBackend(r.ctx, id)
-		if err != nil {
-			continue
-		}
-		conts, err := be.List(r.ctx, map[string]string{labelRecorder: r.nodeID})
-		if err != nil {
-			continue
-		}
-		for _, c := range conts {
-			if r.live(c.Labels[labelRecording]) == nil {
-				_ = be.Remove(r.ctx, c.ID)
-			}
+// removeEncoders removes the encoder containers of this node in be that no recording uses, after the recordings of the
+// last process went on.
+func (r *Runner) removeEncoders(be backend.Backend) {
+	select {
+	case <-r.resumed:
+	case <-r.ctx.Done():
+		return
+	}
+	ctx, cancel := r.whileAnswers(r.ctx, be)
+	defer cancel()
+	conts, err := be.List(ctx, map[string]string{labelRecorder: r.nodeID})
+	if err != nil {
+		return
+	}
+	for _, c := range conts {
+		if r.live(c.Labels[labelRecording]) == nil {
+			_ = be.Remove(ctx, c.ID)
 		}
 	}
 }
@@ -876,7 +884,7 @@ func (r *Runner) resumeRecording(rc model.Recording) {
 	deadline := time.Now().Add(resumeTimeout)
 	for {
 		err := r.resumePart(&rc)
-		if err == nil {
+		if err == nil || r.shuttingDown() { // after a stop, the next start continues the recording
 			return
 		}
 		code := Code(err)
@@ -918,6 +926,8 @@ func (r *Runner) resumePart(rc *model.Recording) error {
 	}
 	rc.Parts = append(rc.Parts, model.RecordingPart{Path: path, StartedAt: r.now()})
 	r.log.Info("recording continues after the restart", "recording", rc.ID, "den", rec.Name, "part", len(rc.Parts))
-	_, err = r.launchRecording(*rc, rec, sess, f)
+	if _, err = r.launchRecording(*rc, rec, sess, f); err != nil {
+		rc.Parts = rc.Parts[:len(rc.Parts)-1]
+	}
 	return err
 }

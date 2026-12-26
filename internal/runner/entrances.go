@@ -45,6 +45,9 @@ var (
 	entranceHoldGrace = 30 * time.Second
 )
 
+// entranceRead runs after an entrance pass read the dens of an entrance and before it decides. Tests delete a den in it.
+var entranceRead = func(string) {}
+
 const (
 	entranceDialTimeout = 30 * time.Second // the handoff wait of the listener
 	entrancePortWindow  = 100              // automatic ports: the target port and the next 100
@@ -84,6 +87,7 @@ type entrance struct {
 	active                 int       // TCP connections in flight
 	retryAt                time.Time // a dead listener starts again after this
 	kicks                  int       // kickEntrances calls for this entrance
+	targetDeletes          int       // deletes of the target den (entrancesDenDeleted)
 	gone                   bool
 
 	bytesIn, bytesOut atomic.Int64
@@ -525,6 +529,9 @@ func (r *Runner) listenEntrance(ctx context.Context, e *entrance) (waiting strin
 	if err != nil {
 		return "", err
 	}
+	if e, err := r.readyEngine(ctx, rec.Engine); err == nil && e.slow {
+		return "", engineSilent(e.id)
+	}
 	r.ents.mu.Lock()
 	spec := backend.ListenSpec{ID: e.ID, Bind: e.Bind, Port: e.Port, Protocol: e.Protocol}
 	r.ents.mu.Unlock()
@@ -908,6 +915,10 @@ func (r *Runner) startNewEntrance(ctx context.Context, e *entrance, listen store
 	if err != nil {
 		return model.Entrance{}, err
 	}
+	// The caller read the target before the runner knew e. From now on a delete counts in targetDeletes.
+	if r.targetGone(ctx, e) {
+		return model.Entrance{}, notFound("no den %q on this node", e.TargetDen)
+	}
 	waiting := fmt.Sprintf("Den %s is %s", listen.Name, listen.State)
 	if running {
 		if waiting, err = r.listenEntrance(ctx, e); err != nil {
@@ -929,11 +940,15 @@ func (r *Runner) startNewEntrance(ctx context.Context, e *entrance, listen store
 		}
 	}
 	caller := activity.CallerFrom(ctx)
+	var closers []io.Closer
 	r.ents.mu.Lock()
 	r.queueEntranceLog(caller, e, "entrance.create", "Made an entrance: "+e.describe(), nil)
-	if waiting != "" {
+	switch {
+	case e.targetDeletes > 0: // during the start: the state is "is gone" already
+		closers = r.detachEntranceLocked(e)
+	case waiting != "":
 		r.setStateLocked(caller, e, model.ForwardWaiting, waiting)
-	} else {
+	default:
 		r.setStateLocked(caller, e, model.ForwardListening, "")
 	}
 	if e.hold {
@@ -941,7 +956,17 @@ func (r *Runner) startNewEntrance(ctx context.Context, e *entrance, listen store
 	}
 	v := r.viewLocked(e, map[string]string{listen.ID: listen.Name, e.TargetDen: e.targetName})
 	r.unlockEntrances()
+	closeAll(closers)
 	return v, nil
+}
+
+// targetGone reports whether the target den of e, on this node, was deleted.
+func (r *Runner) targetGone(ctx context.Context, e *entrance) bool {
+	if e.TargetNode != "" {
+		return false
+	}
+	_, err := r.store.Get(ctx, e.TargetDen)
+	return errors.Is(err, store.ErrNotFound)
 }
 
 // findEntrance returns entrance eid of the visible den listenID.
@@ -984,6 +1009,7 @@ func (r *Runner) UpdateEntrance(ctx context.Context, listenID, eid string, p mod
 	}
 	old := e.Entrance
 	oldPersistent, oldHold, listening := e.persistent, e.hold, e.ln != nil
+	deletes := e.targetDeletes
 	r.ents.mu.Unlock()
 
 	next, persistent := old, oldPersistent
@@ -1058,9 +1084,17 @@ func (r *Runner) UpdateEntrance(ctx context.Context, listenID, eid string, p mod
 	r.unlockEntrances()
 	closeAll(closers)
 	if next.Running && (restart || !listening) {
-		waiting, err := r.listenEntrance(ctx, e)
+		gone, waiting := r.targetGone(ctx, e), ""
+		var err error
+		if !gone {
+			waiting, err = r.listenEntrance(ctx, e)
+		}
+		closers = nil
 		r.ents.mu.Lock()
 		switch {
+		case gone || e.targetDeletes != deletes:
+			closers = r.detachEntranceLocked(e)
+			r.setStateLocked(caller, e, model.ForwardError, fmt.Sprintf("Den %s is gone", e.targetNameOr()))
 		case err != nil && moved:
 			// Back to the old address and mode, where it listened before.
 			e.setConfig(old)
@@ -1074,6 +1108,12 @@ func (r *Runner) UpdateEntrance(ctx context.Context, listenID, eid string, p mod
 			}
 			if listening {
 				_, _ = r.listenEntrance(ctx, e)
+				r.ents.mu.Lock()
+				if e.targetDeletes != deletes {
+					closers = r.detachEntranceLocked(e)
+				}
+				r.ents.mu.Unlock()
+				closeAll(closers)
 			}
 			return model.Entrance{}, err
 		case err != nil:
@@ -1085,6 +1125,7 @@ func (r *Runner) UpdateEntrance(ctx context.Context, listenID, eid string, p mod
 			r.setStateLocked(caller, e, model.ForwardListening, "")
 		}
 		r.unlockEntrances()
+		closeAll(closers)
 	}
 	r.kickEntrances("")
 	r.ents.mu.Lock()
@@ -1208,8 +1249,9 @@ func (r *Runner) entrancesDenDeleted(id string) {
 		case e.ListenDen == id:
 			in = append(in, e)
 		case e.TargetNode == "" && e.TargetDen == id:
+			e.targetDeletes++
 			closers = append(closers, r.detachEntranceLocked(e)...)
-			r.setStateLocked(activity.NodeCaller(), e, model.ForwardError, fmt.Sprintf("Den %s is gone", e.targetName))
+			r.setStateLocked(activity.NodeCaller(), e, model.ForwardError, fmt.Sprintf("Den %s is gone", e.targetNameOr()))
 		}
 	}
 	r.unlockEntrances()
@@ -1221,6 +1263,7 @@ func (r *Runner) entrancesDenDeleted(id string) {
 
 // syncEntrances is one pass over the entrances: each one moves to the state
 // of its dens, and a listener that should run starts.
+// It waits at most callWait for them: an entrance in a silent engine does not hold up the others.
 func (r *Runner) syncEntrances() {
 	r.ents.mu.Lock()
 	list := make([]*entrance, 0, len(r.ents.byID))
@@ -1231,17 +1274,31 @@ func (r *Runner) syncEntrances() {
 	var wg sync.WaitGroup
 	for _, e := range list {
 		if !e.op.TryLock() {
-			continue // a call changes it now
+			continue // a call or the last pass changes it now
+		}
+		done, ok := r.track()
+		if !ok {
+			e.op.Unlock()
+			break
 		}
 		wg.Go(func() {
+			defer done()
 			defer e.op.Unlock()
 			r.syncEntrance(e)
 		})
 	}
-	wg.Wait()
+	all := make(chan struct{})
+	go func() { wg.Wait(); close(all) }()
+	t := time.NewTimer(callWait)
+	defer t.Stop()
+	select {
+	case <-all:
+	case <-t.C:
+	}
 }
 
-// syncEntrance moves e to the state of its dens. Call it with e.op held.
+// syncEntrance moves e to the state of its dens. A delete of a den during the pass wins: what the pass read is old, so
+// it sets no state and leaves no listener. Call it with e.op held.
 func (r *Runner) syncEntrance(e *entrance) {
 	if r.ctx.Err() != nil {
 		return
@@ -1250,6 +1307,7 @@ func (r *Runner) syncEntrance(e *entrance) {
 	defer cancel()
 	r.ents.mu.Lock()
 	skip := e.gone || !e.Running
+	deletes := e.targetDeletes
 	r.ents.mu.Unlock()
 	if skip {
 		return
@@ -1262,8 +1320,14 @@ func (r *Runner) syncEntrance(e *entrance) {
 		r.log.Warn("read the den of an entrance", "entrance", e.ID, "err", err)
 		return
 	}
+	old := func() bool { return e.gone || e.targetDeletes != deletes } // with ents.mu held
 	problem, targetDown := "", ""
 	if e.TargetNode == "" {
+		// The port before the den: a delete removes both, and a den that is gone must not look like a port that is off.
+		off, err := r.targetPortOff(ctx, store.Record{Den: model.Den{ID: e.TargetDen}}, e.TargetPort, e.Protocol)
+		if err != nil {
+			return
+		}
 		target, err := r.store.Get(ctx, e.TargetDen)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -1275,10 +1339,6 @@ func (r *Runner) syncEntrance(e *entrance) {
 			r.ents.mu.Lock()
 			e.targetName = target.Name
 			r.ents.mu.Unlock()
-			off, err := r.targetPortOff(ctx, target, e.TargetPort, e.Protocol)
-			if err != nil {
-				return
-			}
 			if off != "" {
 				problem = fmt.Sprintf("%s %d is not enabled on den %s", portWord(e.Protocol), e.TargetPort, target.Name)
 			}
@@ -1288,8 +1348,13 @@ func (r *Runner) syncEntrance(e *entrance) {
 		}
 	}
 
+	entranceRead(e.ID)
 	node := activity.NodeCaller()
 	r.ents.mu.Lock()
+	if old() {
+		r.ents.mu.Unlock()
+		return
+	}
 	e.listenName = listen.Name
 	var closers []io.Closer
 	start := false
@@ -1315,6 +1380,12 @@ func (r *Runner) syncEntrance(e *entrance) {
 	}
 	waiting, err := r.listenEntrance(ctx, e)
 	r.ents.mu.Lock()
+	if old() {
+		closers = r.detachEntranceLocked(e)
+		r.ents.mu.Unlock()
+		closeAll(closers)
+		return
+	}
 	switch {
 	case isEngineOther(err):
 		// Only a change of the engine helps, and that calls kickEntrances.
@@ -1322,6 +1393,9 @@ func (r *Runner) syncEntrance(e *entrance) {
 			e.retryAt = time.Now().AddDate(100, 0, 0)
 		}
 		r.setStateLocked(node, e, model.ForwardWaiting, fmt.Sprintf("Den %s is in another engine", listen.Name))
+	case isSilent(err):
+		e.retryAt = time.Now().Add(entranceTick)
+		r.setStateLocked(node, e, model.ForwardWaiting, fmt.Sprintf("The runtime of den %s does not answer", listen.Name))
 	case err != nil:
 		e.retryAt = time.Now().Add(entranceTick)
 		r.setStateLocked(node, e, model.ForwardError, err.Error())

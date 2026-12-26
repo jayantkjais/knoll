@@ -23,6 +23,14 @@ import (
 	"github.com/mburakdonmez/knoll/internal/backend"
 )
 
+// awayErr is the error of a call to an engine that is proven to be away.
+func awayErr(text string) error {
+	return backend.WithProof(fmt.Errorf("%w: %s", backend.ErrUnavailable, text), backend.ErrAway)
+}
+
+// noSocketErr is awayErr for a socket that does not exist.
+func noSocketErr() error { return backend.WithProof(backend.ErrUnavailable, backend.ErrNoSocket) }
+
 // fakeBackend is an in-memory engine for runner state tests.
 type fakeBackend struct {
 	mu         sync.Mutex
@@ -75,6 +83,8 @@ type fakeBackend struct {
 	// busyPorts are ports that another program uses in every container.
 	listeners map[string]*fakeListener
 	busyPorts map[int]bool
+	// listenHook, when set, runs at the start of each Listen.
+	listenHook func()
 	// Files for clone tests: image trees by ref, volume trees by name;
 	// container trees live in fakeContainer. imageArch defaults to info.Arch.
 	imageFiles map[string]fakeTree
@@ -832,6 +842,9 @@ func listenerKey(cid, proto string, port int) string {
 }
 
 func (f *fakeBackend) Listen(_ context.Context, id string, spec backend.ListenSpec) (backend.Listener, error) {
+	if f.listenHook != nil {
+		f.listenHook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, ok := f.conts[id]

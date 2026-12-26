@@ -305,8 +305,10 @@ func (r *Runner) ReceiveCloneSection(ctx context.Context, id, name string, body 
 
 // putPhaseIn writes the phase of incoming clone in while it lives: after an end removed the row, a write adds it again.
 func (r *Runner) putPhaseIn(ctx context.Context, id string, in *cloneIn, phase string) error {
-	r.cloneMu.Lock() // the end removes the row under cloneMu
-	defer r.cloneMu.Unlock()
+	if err := r.lockClones(ctx); err != nil { // the end removes the row under cloneMu
+		return err
+	}
+	defer r.unlockClones()
 	r.mu.Lock()
 	live := r.clonesIn[id] == in
 	r.mu.Unlock()
@@ -478,13 +480,15 @@ func (r *Runner) loadCloneImage(ctx context.Context, be backend.Backend, archive
 		return err
 	}
 	var out jobOutput
-	err = loadStream(ctx, be, f, ref, &out, func(int64) {})
+	err = loadStream(ctx, r, be, f, ref, &out, func(int64) {})
 	if err == nil {
 		err = r.restoreTags(ctx, be, before.identity, tags, a, ref)
 	}
 	if err == nil && retag != "" {
 		if err = retagImage(ctx, be, before.identity, ref, retag); err != nil {
-			_ = be.RemoveImage(context.WithoutCancel(ctx), retag)
+			lctx, end := r.untilSilent(ctx, be)
+			_ = be.RemoveImage(lctx, retag)
+			end()
 		}
 	}
 	if err != nil {
@@ -717,11 +721,16 @@ func (r *Runner) recoverIn(ctx context.Context, row store.Clone, d *cloneData) e
 			return err
 		}
 		if be != nil {
+			ctx, end := r.whileAnswers(ctx, be)
+			defer end()
 			if err := r.removePartialClone(ctx, be, row.ID); err != nil {
 				return err
 			}
 			if d.CommitRef != "" {
 				removeImage(ctx, r, be, d.CommitRef)
+			}
+			if cause := context.Cause(ctx); isSilent(cause) {
+				return cause
 			}
 		}
 		removeFile(r, r.cloneArchivePath(row.ID))

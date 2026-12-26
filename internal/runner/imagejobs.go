@@ -28,12 +28,17 @@ const reportEvery = 500 * time.Millisecond
 const cleanupTimeout = 2 * time.Minute
 
 // jobRun wraps the Run of a runner job: it ends when the runner closes, and
-// Close waits for it.
+// Close waits for it. A job that meets Close before fn starts ends as canceled, as a job that runs.
 func (r *Runner) jobRun(fn func(ctx context.Context, report func(*model.Progress)) error) func(context.Context, func(*model.Progress)) error {
 	return func(ctx context.Context, report func(*model.Progress)) error {
 		done, ok := r.track()
 		if !ok {
-			return errors.New("the node is shutting down")
+			select {
+			case <-ctx.Done(): // Close cancels its jobs before r.ctx
+				return ctx.Err()
+			case <-r.ctx.Done(): // a retry after Close, on a queue that outlives the runner
+				return errors.New("the node is shutting down")
+			}
 		}
 		defer done()
 		ctx, cancel := context.WithCancel(ctx)
@@ -154,7 +159,7 @@ func (m *imageManager) runLoad(ctx context.Context, id string, kind model.DenKin
 	t.Begin("load")
 	stop := reportLoop(ctx, report, t.Snapshot)
 	var out jobOutput
-	err = loadFile(ctx, be, dst, ref, &out, func(n int64) { t.Received("load", n) })
+	err = loadFile(ctx, m.r, be, dst, ref, &out, func(n int64) { t.Received("load", n) })
 	if err != nil {
 		t.FailActive()
 	} else {
@@ -177,13 +182,15 @@ func (m *imageManager) runLoad(ctx context.Context, id string, kind model.DenKin
 // loadFile streams a tarball into the engine and checks that ref is there. A
 // cancel stops the upload; after a full upload the engine finishes the load
 // anyway, so loadFile waits for it and then reports the cancel (the caller undoes it).
-func loadFile(ctx context.Context, be backend.Backend, path, ref string, out *jobOutput, moved func(int64)) error {
+func loadFile(ctx context.Context, r *Runner, be backend.Backend, path, ref string, out *jobOutput, moved func(int64)) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err := be.LoadImage(context.WithoutCancel(ctx), &countingReader{ctx: ctx, r: f, moved: moved}, out.add); err != nil {
+	lctx, end := r.untilSilent(ctx, be)
+	defer end()
+	if err := be.LoadImage(lctx, &countingReader{ctx: ctx, r: f, moved: moved}, out.add); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -355,6 +362,8 @@ const stepsEnd = 10 * time.Second
 func (m *imageManager) undo(be backend.Backend, before engineSnapshot, ref string, out *jobOutput) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(m.r.ctx), cleanupTimeout)
 	defer cancel()
+	ctx, end := m.r.whileAnswers(ctx, be)
+	defer end()
 	log := m.r.log
 	ignore := func(err error) bool {
 		return err == nil || errors.Is(err, backend.ErrNotFound) || errors.Is(err, backend.ErrConflict)

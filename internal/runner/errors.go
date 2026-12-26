@@ -19,9 +19,14 @@ type Error struct {
 	Kind    model.DenKind // DetailImageMissing
 	Engine  string        // DetailImageMissing, DetailEngineNotReady, DetailEngineOther
 	answers bool          // DetailEngineNotReady: the engine answers, but its dens are not known
+	silent  bool          // DetailEngineNotReady: the engine takes calls and does not answer them (isSilent)
+	away    error         // the proof that the engine is away (awayProof), or nil
 }
 
 func (e *Error) Error() string { return e.Message }
+
+// ErrClosed is the answer to a call that a closed runner cannot do.
+var ErrClosed = errorf(model.ErrUnavailable, "The node changes its settings or stops. Try again.")
 
 // ErrorDetail is the JSON error body of err.
 func ErrorDetail(err error) model.ErrorDetail {

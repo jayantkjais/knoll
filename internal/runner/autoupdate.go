@@ -7,11 +7,19 @@ import (
 	"github.com/mburakdonmez/knoll/internal/model"
 )
 
-// engineConnected starts the auto image update check of engine id in the
-// background, and on the built-in engine the auto gVisor update. Callers may hold engineMu.
-func (r *Runner) engineConnected(id string) {
+// engineConnected runs after the first good look at each new connection. It starts in the background: the auto image
+// update check, on the built-in engine the auto gVisor update, and one time the clean-up of old encoders.
+func (r *Runner) engineConnected(e liveEngine) {
+	id := e.id
+	r.engineMu.Lock()
+	clean := !r.conns[id].cleaned
+	r.conns[id].cleaned = true
+	r.engineMu.Unlock()
+	if clean {
+		r.background(func() { r.removeEncoders(e.be) })
+	}
 	r.background(func() {
-		if _, err := r.checkImageUpdates(r.ctx, id); err != nil {
+		if _, err := r.checkImageUpdates(r.closeCtx, id); err != nil {
 			r.log.Warn("auto image update", "engine", id, "err", err)
 		}
 	})
@@ -45,10 +53,7 @@ func (r *Runner) checkImageUpdates(ctx context.Context, id string) ([]model.Job,
 	m := r.img
 	m.autoMu.Lock()
 	defer m.autoMu.Unlock()
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	if closed || m.imageUpdates()[id] == r.cfg.Version {
+	if m.imageUpdates()[id] == r.cfg.Version {
 		return nil, nil
 	}
 	_, be, info, err := r.engineBackend(ctx, id)
@@ -81,6 +86,11 @@ func (r *Runner) checkImageUpdates(ctx context.Context, id string) ([]model.Job,
 			}
 			ims[k] = im
 		}
+	}
+	m.autoJobsMu.Lock()
+	defer m.autoJobsMu.Unlock()
+	if r.Closed() {
+		return nil, nil // the next runner checks again
 	}
 	var out []model.Job
 	for _, k := range outdated {
